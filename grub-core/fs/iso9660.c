@@ -28,8 +28,18 @@
 #include <grub/fshelp.h>
 #include <grub/charset.h>
 #include <grub/datetime.h>
+#include <grub/ventoy.h>
 
 GRUB_MOD_LICENSE ("GPLv3+");
+
+static int g_ventoy_no_joliet = 0;
+static int g_ventoy_cur_joliet = 0;
+static grub_uint64_t g_ventoy_last_read_pos = 0;
+static grub_uint64_t g_ventoy_last_read_offset = 0;
+static grub_uint64_t g_ventoy_last_read_dirent_pos = 0;
+static grub_uint64_t g_ventoy_last_read_dirent_offset = 0;
+static grub_uint64_t g_ventoy_last_file_dirent_pos = 0;
+static grub_uint64_t g_ventoy_last_file_dirent_offset = 0;
 
 #define GRUB_ISO9660_FSTYPE_DIR		0040000
 #define GRUB_ISO9660_FSTYPE_REG		0100000
@@ -242,9 +252,9 @@ read_node (grub_fshelp_node_t node, grub_off_t off, grub_size_t len, char *buf)
       toread = grub_le_to_cpu32 (node->dirents[i].size);
       if (toread > len)
 	toread = len;
-      err = grub_disk_read (node->data->disk,
-			    ((grub_disk_addr_t) grub_le_to_cpu32 (node->dirents[i].first_sector)) << GRUB_ISO9660_LOG2_BLKSZ,
-			    off, toread, buf);
+      g_ventoy_last_read_pos = ((grub_disk_addr_t) grub_le_to_cpu32 (node->dirents[i].first_sector)) << GRUB_ISO9660_LOG2_BLKSZ;
+      g_ventoy_last_read_offset = off;
+      err = grub_disk_read (node->data->disk, g_ventoy_last_read_pos, off, toread, buf);
       if (err)
 	return err;
       len -= toread;
@@ -442,6 +452,7 @@ grub_iso9660_mount (grub_disk_t disk)
 
   data->disk = disk;
 
+  g_ventoy_cur_joliet = 0;
   block = 16;
   do
     {
@@ -472,8 +483,11 @@ grub_iso9660_mount (grub_disk_t disk)
                 (voldesc.escape[2] == 0x43) ||  /* UCS-2 Level 2.  */
                 (voldesc.escape[2] == 0x45)))	/* UCS-2 Level 3.  */
         {
-          copy_voldesc = 1;
-          data->joliet = 1;
+          if (0 == g_ventoy_no_joliet) {
+            copy_voldesc = 1;
+            data->joliet = 1;
+            g_ventoy_cur_joliet = 1;
+          }
         }
 
       if (copy_voldesc)
@@ -672,6 +686,11 @@ grub_iso9660_iterate_dir (grub_fshelp_node_t dir,
       if (read_node (dir, offset, sizeof (dirent), (char *) &dirent))
 	return 0;
 
+      if ((dirent.flags & FLAG_TYPE) != FLAG_TYPE_DIR) {
+        g_ventoy_last_read_dirent_pos = g_ventoy_last_read_pos;
+        g_ventoy_last_read_dirent_offset = g_ventoy_last_read_offset;
+      }
+
       /* The end of the block, skip to the next one.  */
       if (!dirent.len)
 	{
@@ -719,6 +738,8 @@ grub_iso9660_iterate_dir (grub_fshelp_node_t dir,
 	  {
 	    if ((dirent.flags & FLAG_TYPE) == FLAG_TYPE_DIR)
 	      ctx.type = GRUB_FSHELP_DIR;
+        else if ((dirent.flags & FLAG_TYPE) == 3)
+          ctx.type = GRUB_FSHELP_DIR;
 	    else
 	      ctx.type = GRUB_FSHELP_REG;
 	  }
@@ -824,6 +845,8 @@ grub_iso9660_iterate_dir (grub_fshelp_node_t dir,
 	  }
 	if (hook (ctx.filename, ctx.type, node, hook_data))
 	  {
+        g_ventoy_last_file_dirent_pos = g_ventoy_last_read_dirent_pos;
+        g_ventoy_last_file_dirent_offset = g_ventoy_last_read_dirent_offset;
 	    if (ctx.filename_alloc)
 	      grub_free (ctx.filename);
 	    return 1;
@@ -1093,8 +1116,27 @@ grub_iso9660_mtime (grub_device_t device, grub_int32_t *timebuf)
   return err;
 }
 
+void grub_iso9660_set_nojoliet(int nojoliet)
+{
+    g_ventoy_no_joliet = nojoliet;
+}
 
-
+int grub_iso9660_is_joliet(void)
+{
+    return g_ventoy_cur_joliet;
+}
+
+grub_uint64_t grub_iso9660_get_last_read_pos(grub_file_t file)
+{
+    (void)file;
+    return (g_ventoy_last_read_pos << GRUB_DISK_SECTOR_BITS);
+}
+
+grub_uint64_t grub_iso9660_get_last_file_dirent_pos(grub_file_t file)
+{
+    (void)file;
+    return (g_ventoy_last_file_dirent_pos << GRUB_DISK_SECTOR_BITS) + g_ventoy_last_file_dirent_offset;
+}
 
 static struct grub_fs grub_iso9660_fs =
   {

@@ -22,11 +22,16 @@
 #include <grub/misc.h>
 #include <grub/mm.h>
 
+grub_uint8_t g_sys_sb = 0;
+grub_uint8_t g_sb_policy = VTOY_SB_POLICY_BYPASS;
+
 /* The initial context.  */
 static struct grub_env_context initial_context;
 
 /* The current context.  */
 struct grub_env_context *grub_current_context = &initial_context;
+
+static grub_env_read_hook_t vtoy_menu_lang_read_hook;
 
 /* Return the hash representation of the string S.  */
 static unsigned int
@@ -134,12 +139,19 @@ grub_env_get (const char *name)
 {
   struct grub_env_var *var;
 
+  if (name && vtoy_menu_lang_read_hook && grub_strncmp(name, "VTLANG_", 7) == 0)
+    return vtoy_menu_lang_read_hook(NULL, name);
+
   var = grub_env_find (name);
   if (! var)
     return 0;
 
   if (var->read_hook)
     return var->read_hook (var, var->value);
+
+  /* theme var hook will cause them return '' after unset */
+  if (var->value && var->value[0] == 0 && grub_strcmp(name, "theme") == 0)
+    return 0;
 
   return var->value;
 }
@@ -218,6 +230,13 @@ grub_register_variable_hook (const char *name,
 }
 
 grub_err_t
+grub_register_vtoy_menu_lang_hook(grub_env_read_hook_t read_hook)
+{
+  vtoy_menu_lang_read_hook = read_hook;
+  return GRUB_ERR_NONE;
+}
+
+grub_err_t
 grub_env_export (const char *name)
 {
   struct grub_env_var *var;
@@ -226,12 +245,12 @@ grub_env_export (const char *name)
   if (! var)
     {
       grub_err_t err;
-      
+
       err = grub_env_set (name, "");
       if (err)
 	return err;
       var = grub_env_find (name);
-    }    
+    }
   var->global = 1;
 
   return GRUB_ERR_NONE;

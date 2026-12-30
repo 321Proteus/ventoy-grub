@@ -40,6 +40,7 @@
 #include <grub/btrfs.h>
 #include <grub/crypto.h>
 #include <grub/diskfilter.h>
+#include <grub/ventoy.h>
 
 GRUB_MOD_LICENSE ("GPLv3+");
 
@@ -232,6 +233,10 @@ struct grub_btrfs_extent_data
 #define GRUB_BTRFS_COMPRESSION_ZSTD 3
 
 #define GRUB_BTRFS_OBJECT_ID_CHUNK 0x100
+
+static grub_uint64_t g_last_chunk_type = 0;
+static grub_uint8_t g_last_compress_type = 0;
+
 
 static grub_disk_addr_t superblock_sectors[] = { 64 * 2, 64 * 1024 * 2,
   256 * 1048576 * 2, 1048576ULL * 1048576ULL * 2
@@ -948,6 +953,8 @@ grub_btrfs_read_logical (struct grub_btrfs_data *data, grub_disk_addr_t addr,
 		      grub_le_to_cpu16 (chunk->nsubstripes),
 		      chunk_stripe_length);
 
+    g_last_chunk_type = grub_le_to_cpu64 (chunk->type) & ~GRUB_BTRFS_CHUNK_TYPE_BITS_DONTCARE;
+
 	switch (grub_le_to_cpu64 (chunk->type)
 		& ~GRUB_BTRFS_CHUNK_TYPE_BITS_DONTCARE)
 	  {
@@ -1491,6 +1498,8 @@ grub_btrfs_extent_read (struct grub_btrfs_data *data,
 		      "encryption not supported");
 	  return -1;
 	}
+
+    g_last_compress_type = data->extent->compression;
 
       if (data->extent->compression != GRUB_BTRFS_COMPRESSION_NONE
 	  && data->extent->compression != GRUB_BTRFS_COMPRESSION_ZLIB
@@ -2137,6 +2146,83 @@ grub_btrfs_label (grub_device_t device, char **label)
 
   return grub_errno;
 }
+
+int grub_btrfs_get_file_chunk(grub_uint64_t part_start, grub_file_t file, ventoy_img_chunk_list *chunk_list)
+{
+    grub_uint32_t i = 0;
+    grub_off_t size = 0;
+    grub_off_t read = 0;
+    grub_disk_t disk = NULL;
+    char *buf = NULL;
+    void *read_hook_data = NULL;
+    grub_disk_read_hook_t read_hook = NULL;
+    struct grub_btrfs_data *data = (struct grub_btrfs_data *)file->data;
+
+    if (data->n_devices_attached != 1)
+    {
+        chunk_list->err_code = VTOY_CHUNK_ERR_MULTI_DEV;
+        return 1;
+    }
+
+    buf = (char *)grub_malloc(VTOY_CHUNK_BUF_SIZE);
+    if (!buf)
+    {
+        return 1;
+    }
+
+
+    //trigger read
+    grub_file_read(file, buf, 512);
+    grub_file_seek(file, 0);
+    
+    if (g_last_chunk_type != GRUB_BTRFS_CHUNK_TYPE_SINGLE)
+    {
+        chunk_list->err_code = VTOY_CHUNK_ERR_RAID;
+        grub_free(buf);
+        return 1;
+    }
+    else if (g_last_compress_type != GRUB_BTRFS_COMPRESSION_NONE)
+    {
+        chunk_list->err_code = VTOY_CHUNK_ERR_COMPRESS;
+        grub_free(buf);
+        return 1;
+    }
+
+    disk = data->devices_attached[0].dev->disk;
+    read_hook = disk->read_hook;
+    read_hook_data = disk->read_hook_data;
+    
+    disk->read_hook = (grub_disk_read_hook_t)(void *)grub_disk_blocklist_read2;
+    disk->read_hook_data = chunk_list;
+
+    chunk_list->buf = buf;
+    chunk_list->last_off = 0;
+    chunk_list->err_code = 0;
+
+    for (size = file->size; size > 0 && chunk_list->err_code == 0; size -= read)
+    {
+        read = (size > VTOY_CHUNK_BUF_SIZE) ? VTOY_CHUNK_BUF_SIZE : size;
+        grub_file_read(file, buf, read);
+    }
+
+    disk->read_hook = read_hook;
+    disk->read_hook_data = read_hook_data;
+
+    chunk_list->buf = NULL;
+    chunk_list->last_off = 0;
+
+    grub_free(buf);
+
+    for (i = 0; i < chunk_list->cur_chunk; i++)
+    {
+        chunk_list->chunk[i].disk_start_sector += part_start;
+        chunk_list->chunk[i].disk_end_sector += part_start;
+    }
+
+    return 0;
+}
+
+
 
 #ifdef GRUB_UTIL
 static grub_err_t
